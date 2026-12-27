@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>로우바둑이 원격 멀티 (삥 · 하프 전용)</title>
+  <style>
+    body { margin:0; font-family:system-ui,sans-serif; background:#0d1a14; color:#eef5f1; padding:16px; }
+    .wrap { max-width:980px; margin:0 auto; display:grid; gap:12px; }
+    .box { background:#16261f; border:1px solid rgba(255,255,255,.12); border-radius:12px; padding:14px; }
+    .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; justify-content:space-between; }
+    input, button { padding:9px 12px; border-radius:8px; border:1px solid rgba(255,255,255,.15); background:#0d1713; color:#fff; font-weight:600; }
+    button { cursor:pointer; }
+    .gold { background:#eab308; color:#111; border:none; }
+    .red { background:#ef4444; color:#fff; border:none; }
+    .seats { display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:8px; }
+    .seat { background:#0f1d17; border:1px solid rgba(255,255,255,.12); border-radius:10px; padding:10px; }
+    .seat.turn { border-color:#eab308; }
+    .hand { display:flex; gap:8px; flex-wrap:wrap; margin-top:10px; }
+    .card { width:68px; height:96px; background:#f8faf8; color:#111; border-radius:8px; padding:6px; display:flex; flex-direction:column; justify-content:space-between; font-weight:700; border:2px solid transparent; user-select:none; }
+    .card.red { color:#c62828; }
+    .card.sel { border-color:#ef4444; transform:translateY(-8px); }
+    .logs { max-height:140px; overflow:auto; font-size:13px; color:#9cb3a8; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="box row">
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <input id="name" placeholder="닉네임" value="친구1" style="width:120px" />
+        <input id="room" placeholder="방 코드" value="BADUGI1" style="width:120px" />
+        <button class="gold" id="joinBtn">입장</button>
+        <button id="startBtn">게임 시작 (2명 이상)</button>
+      </div>
+      <div id="status">대기 중 · 팟: 0</div>
+    </div>
+
+    <div class="box">
+      <div class="seats" id="seats"></div>
+      <div class="hand" id="hand"></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px" id="actions"></div>
+    </div>
+
+    <div class="box logs" id="logs"></div>
+  </div>
+
+  <script src="/socket.io/socket.io.js"></script>
+  <script>
+    const socket = io();
+    const SYM = { S: '♠', D: '◆', H: '♥', C: '♣' };
+    const RANK = { 1: 'A', 11: 'J', 12: 'Q', 13: 'K' };
+    let state = null;
+    let selected = new Set();
+
+    document.getElementById('joinBtn').onclick = () => {
+      selected.clear();
+      socket.emit('room:join', {
+        code: document.getElementById('room').value,
+        name: document.getElementById('name').value
+      });
+    };
+    document.getElementById('startBtn').onclick = () => socket.emit('game:start');
+
+    socket.on('room:state', (next) => {
+      state = next;
+      render();
+    });
+
+    function render() {
+      if (!state) return;
+      const me = state.players.find(p => p.id === socket.id);
+      const isMyTurn = state.turnId === socket.id && me && !me.folded;
+      document.getElementById('status').textContent = `방 ${state.code} · ${state.phase} · 팟: ${state.pot}`;
+
+      const seats = document.getElementById('seats');
+      seats.innerHTML = '';
+      for (const p of state.players) {
+        const d = document.createElement('div');
+        d.className = `seat ${p.id === state.turnId ? 'turn' : ''}`;
+        const cardsTxt = p.hand ? p.hand.map(c => `${SYM[c.suit]}${RANK[c.rank] || c.rank}`).join(' ') : `카드 ${p.handCount}장`;
+        d.innerHTML = `<div><strong>${p.name}</strong> ${p.folded ? '(다이)' : ''}</div><div>${p.chips}칩 · 베팅 ${p.bet}</div><div style="font-size:12px;color:#9cb3a8;margin-top:4px">${cardsTxt} ${p.evalName ? '· ' + p.evalName : ''}</div>`;
+        seats.appendChild(d);
+      }
+
+      const handEl = document.getElementById('hand');
+      handEl.innerHTML = '';
+      (state.myHand || []).forEach((c, i) => {
+        const el = document.createElement('div');
+        const red = c.suit === 'H' || c.suit === 'D';
+        const r = RANK[c.rank] || c.rank;
+        el.className = `card ${red ? 'red' : ''} ${selected.has(i) ? 'sel' : ''}`;
+        el.innerHTML = `<div>${r}</div><div style="text-align:center;font-size:24px">${SYM[c.suit]}</div><div style="text-align:right">${r}</div>`;
+        el.onclick = () => {
+          if (!state.phase.startsWith('draw_')) return;
+          selected.has(i) ? selected.delete(i) : selected.add(i);
+          render();
+        };
+        handEl.appendChild(el);
+      });
+
+      const actions = document.getElementById('actions');
+      actions.innerHTML = '';
+      const addBtn = (label, cls, disabled, fn) => {
+        const b = document.createElement('button');
+        b.textContent = label;
+        if (cls) b.className = cls;
+        b.disabled = !isMyTurn || disabled;
+        b.onclick = fn;
+        actions.appendChild(b);
+      };
+
+      if (state.phase.startsWith('bet_')) {
+        const toCall = me ? Math.max(0, state.currentBet - me.bet) : 0;
+        const halfAmt = Math.max(state.baseBbing, Math.floor(state.pot / 2));
+        addBtn(`학교베팅(삥) ${state.baseBbing}`, 'gold', state.currentBet > 0, () => socket.emit('game:bet', 'bbing'));
+        addBtn(`하프 +${halfAmt}`, 'gold', false, () => socket.emit('game:bet', 'half'));
+        addBtn(toCall === 0 ? '체크' : `콜 (${toCall})`, '', false, () => socket.emit('game:bet', 'call'));
+        addBtn('다이', 'red', false, () => socket.emit('game:bet', 'fold'));
+      } else if (state.phase.startsWith('draw_')) {
+        addBtn(selected.size ? `${selected.size}장 교환` : '패스', 'gold', false, () => {
+          socket.emit('game:draw', [...selected]);
+          selected.clear();
+        });
+      }
+
+      document.getElementById('logs').innerHTML = [...state.logs].reverse().map(x => `<div>${x}</div>`).join('');
+    }
+  </script>
+</body>
+</html>
