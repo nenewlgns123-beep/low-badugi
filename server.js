@@ -10,7 +10,9 @@ const io = new Server(server);
 app.use(express.static(path.join(__dirname, 'public')));
 
 const PORT = process.env.PORT || 3000;
-const BASE_BBING = 100;
+const STARTING_CHIPS = 100000; // 스타팅 칩 10만
+const REBUY_AMOUNT = 100000;   // 칩 추가 단위 10만
+const ALLOWED_BBING = [3000, 5000];
 const SUITS = ['S', 'D', 'H', 'C'];
 const RANKS = { 1: 'A', 11: 'J', 12: 'Q', 13: 'K' };
 const PHASES = ['bet_0', 'draw_1', 'bet_1', 'draw_2', 'bet_2', 'draw_3', 'bet_3', 'showdown'];
@@ -74,14 +76,15 @@ function getOrCreateRoom(code) {
     rooms.set(code, {
       code,
       phase: 'lobby',
+      baseBbing: 3000, // 기본 학교 3,000
       pot: 0,
       currentBet: 0,
       turnIndex: 0,
       dealerIndex: -1,
       deck: [],
-      players: [], // { id, name, chips, folded, bet, hand, evalName }
+      players: [],
       acted: new Set(),
-      logs: [`방 ${code} 생성됨`]
+      logs: [`방 ${code} 생성됨 (스타팅 칩 ${STARTING_CHIPS.toLocaleString()})`]
     });
   }
   return rooms.get(code);
@@ -109,7 +112,8 @@ function emitRoomState(room) {
       phase: room.phase,
       pot: room.pot,
       currentBet: room.currentBet,
-      baseBbing: BASE_BBING,
+      baseBbing: room.baseBbing,
+      rebuyAmount: REBUY_AMOUNT,
       turnId: room.players[room.turnIndex]?.id || null,
       players: publicPlayers,
       myHand: p.hand,
@@ -140,7 +144,7 @@ function resolveShowdown(room, reasonText = '') {
   const share = Math.floor(room.pot / winners.length);
   for (const w of winners) w.chips += share;
   const suffix = bestEval ? ` (${bestEval.name})` : '';
-  pushLog(room, `${reasonText}승자: ${winners.map(w => w.name).join(', ')}${suffix} · ${share} 획득`);
+  pushLog(room, `${reasonText}승자: ${winners.map(w => w.name).join(', ')}${suffix} · ${share.toLocaleString()} 획득`);
   room.pot = 0;
   room.phase = 'showdown';
 }
@@ -189,20 +193,49 @@ io.on('connection', (socket) => {
       room.players.push({
         id: socket.id,
         name: cleanName,
-        chips: 5000,
+        chips: STARTING_CHIPS,
         folded: false,
         bet: 0,
         hand: []
       });
-      pushLog(room, `${cleanName}님 입장`);
+      pushLog(room, `${cleanName}님 입장 (${STARTING_CHIPS.toLocaleString()}칩)`);
     }
     emitRoomState(room);
   });
 
-  socket.on('game:start', () => {
+  // 학교 금액 선택 (3000 또는 5000)
+  socket.on('room:setBbing', (amount) => {
+    if (!currentRoom) return;
+    const room = rooms.get(currentRoom);
+    if (!room) return;
+    const val = Number(amount);
+    if (!ALLOWED_BBING.includes(val)) return;
+    room.baseBbing = val;
+    pushLog(room, `학교 금액이 ${val.toLocaleString()}칩으로 변경되었습니다.`);
+    emitRoomState(room);
+  });
+
+  // 중간 칩 추가 (리바이)
+  socket.on('player:rebuy', () => {
+    if (!currentRoom) return;
+    const room = rooms.get(currentRoom);
+    if (!room) return;
+    const player = room.players.find(p => p.id === socket.id);
+    if (!player) return;
+    player.chips += REBUY_AMOUNT;
+    pushLog(room, `${player.name}님이 ${REBUY_AMOUNT.toLocaleString()}칩을 추가했습니다. (보유: ${player.chips.toLocaleString()}칩)`);
+    emitRoomState(room);
+  });
+
+  socket.on('game:start', (selectedBbing) => {
     if (!currentRoom) return;
     const room = rooms.get(currentRoom);
     if (!room || room.players.length < 2) return;
+
+    const val = Number(selectedBbing);
+    if (ALLOWED_BBING.includes(val)) {
+      room.baseBbing = val;
+    }
 
     const deck = createDeck();
     room.pot = 0;
@@ -214,15 +247,15 @@ io.on('connection', (socket) => {
     room.deck = deck;
 
     for (const p of room.players) {
-      if (p.chips <= 0) p.chips = 5000;
+      if (p.chips <= 0) p.chips = STARTING_CHIPS;
       p.folded = false;
       p.bet = 0;
-      const ante = Math.min(p.chips, BASE_BBING);
+      const ante = Math.min(p.chips, room.baseBbing);
       p.chips -= ante;
       room.pot += ante;
       p.hand = deck.splice(0, 4);
     }
-    pushLog(room, `새 판 시작 (기본 판돈 ${BASE_BBING})`);
+    pushLog(room, `새 판 시작 (학교 ${room.baseBbing.toLocaleString()}칩)`);
     emitRoomState(room);
   });
 
@@ -239,28 +272,28 @@ io.on('connection', (socket) => {
       actor.folded = true;
       pushLog(room, `${actor.name} 다이`);
     } else if (type === 'bbing') {
-      if (room.currentBet > 0) return; // 학교베팅(삥)은 선두/미베팅 상태만 허용
-      const amt = Math.min(actor.chips, BASE_BBING);
+      if (room.currentBet > 0) return;
+      const amt = Math.min(actor.chips, room.baseBbing);
       actor.chips -= amt;
       actor.bet += amt;
       room.pot += amt;
       room.currentBet = Math.max(room.currentBet, actor.bet);
-      pushLog(room, `${actor.name} 학교베팅(삥) ${amt}`);
+      pushLog(room, `${actor.name} 학교베팅(삥) ${amt.toLocaleString()}`);
     } else if (type === 'half') {
-      const halfAmt = Math.max(BASE_BBING, Math.floor(room.pot / 2));
+      const halfAmt = Math.max(room.baseBbing, Math.floor(room.pot / 2));
       const pay = Math.min(actor.chips, toCall + halfAmt);
       actor.chips -= pay;
       actor.bet += pay;
       room.pot += pay;
       room.currentBet = actor.bet;
       room.acted.clear();
-      pushLog(room, `${actor.name} 하프(+${halfAmt})`);
+      pushLog(room, `${actor.name} 하프(+${halfAmt.toLocaleString()})`);
     } else if (type === 'call') {
       const pay = Math.min(actor.chips, toCall);
       actor.chips -= pay;
       actor.bet += pay;
       room.pot += pay;
-      pushLog(room, `${actor.name} ${pay === 0 ? '체크' : `콜(${pay})`}`);
+      pushLog(room, `${actor.name} ${pay === 0 ? '체크' : `콜(${pay.toLocaleString()})`}`);
     } else {
       return;
     }
